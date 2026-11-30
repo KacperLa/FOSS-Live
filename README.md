@@ -18,8 +18,10 @@ This server does not execute shell commands, browse, or control devices itself.
 Provider adapters support OpenAI-style chat completions, multipart WAV transcription,
 streaming WAV speech output, and an optional decision endpoint. The tested speech
 providers are Parakeet and Pocket TTS. Experimental `native_audio_in` sends audio
-directly to a compatible multimodal chat model instead of ASR. It has no real input
-transcript and omits transcript-based turn-completion decisions. Native audio has
+directly to a compatible multimodal chat model instead of ASR. Enable
+`native_audio_transcripts` to run the configured STT provider (Parakeet) in parallel
+for input transcript events only; the text is never inserted into Gemma's input or
+used for turn decisions. Without that option, native input emits a placeholder. Native audio has
 a bounded audio interruption check while the assistant speaks.
 
 ## Build and run
@@ -41,6 +43,9 @@ loopback sockets but need no GPU, real providers, microphone, or credentials.
 The script also enforces a conservative 200 KB limit on the main source file.
 
 ## Client protocol
+
+See [Building agent tasks from Live conversation events](docs/client-delegation.md)
+for transcript handling, contextual agent requests, progress, and recovery.
 
 ```text
 Supported protocol (OpenAI Live CLIENT-DELEGATION SUBSET, not full Realtime)
@@ -147,3 +152,24 @@ TTS semaphore/header/first-PCM timing, first audio transport handoff, result dec
 and interruption assessments. Transport handoff does not prove speaker playback.
 No microphone audio is persisted; existing optional conversation-text logging and
 owner restrictions still apply. No new model, dependency or tool-retry policy.
+
+## Native-audio transcript events
+
+With `native_audio_in` and `native_audio_transcripts` enabled, committed speech is
+sent to both the native-audio model and the configured `stt_url`. Parakeet returns
+one `session.input_transcript.delta` per accepted turn with `start_ms`/`end_ms`
+on the session timeline, rather than token-level streaming partials. Clients
+accumulate these standard events; there is no custom transcript-done event.
+Input intervals are approximate VAD buffer times, not word alignments. Assistant
+transcripts come from synthesized text, with first/last transport delivery times;
+Parakeet does not retranscribe assistant audio. Playback on a device is not proven.
+
+Gemma starts immediately and can stream speech while transcription runs. Its final
+response processing (including delegation) waits for the transcript event, so a
+client can build its request from the transcript. STT has a 12-second request
+limit. On failure a recoverable `transcription` error is emitted and generation
+continues without a fabricated transcript; transcript-only clients must handle
+that missing input explicitly. Committed transcriptions survive barge-in and emit
+in input order; closing the session cancels them. Suppressed noise/backchannels
+are not transcribed. No WAV/audio is persisted. When existing conversation-text
+logging is enabled for the session owner, real input transcripts are now included.

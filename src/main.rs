@@ -122,6 +122,7 @@ struct Config {
     stt_key: String,
     stt_model: String,
     native_audio_in: bool,
+    native_audio_transcripts: bool,
     tts_url: String,
     tts_key: String,
     tts_model: String,
@@ -162,6 +163,7 @@ impl Default for Config {
             stt_key: String::new(),
             stt_model: "Parakeet/parakeet-tdt-0.6b-v3".into(),
             native_audio_in: false,
+            native_audio_transcripts: false,
             tts_url: String::new(),
             tts_key: String::new(),
             tts_model: "Pocket/pocket-tts".into(),
@@ -1244,6 +1246,7 @@ struct Utterance {
     history: usize,
     ack: Option<String>,
     ready: Instant,
+    start_ms: Option<u64>,
     allowed: Arc<AtomicBool>,
     played: Arc<AtomicBool>,
 }
@@ -1281,7 +1284,19 @@ struct ResultBuffer {
     text: String,
     speak: bool,
 }
+struct NativeTranscription {
+    pcm: Vec<i16>,
+    start_ms: u64,
+    end_ms: u64,
+    done: tokio::sync::oneshot::Sender<()>,
+}
 enum Input {
+    Transcript {
+        text: Result<String>,
+        start_ms: u64,
+        end_ms: u64,
+        done: tokio::sync::oneshot::Sender<()>,
+    },
     NativeVerdict {
         revision: u64,
         verdict: String,
@@ -1293,6 +1308,7 @@ enum Input {
     AudioCommit {
         revision: u64,
         content: Value,
+        transcription: Option<NativeTranscription>,
     },
     TextDelta {
         id: String,
@@ -1500,6 +1516,7 @@ struct Session {
     last_progress: Instant,
     journal: Journal,
     input_frames: u64,
+    transcript_tail: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 impl Session {
     fn new(
@@ -1568,6 +1585,7 @@ impl Session {
                 last_progress: Instant::now(),
                 journal,
                 input_frames: 0,
+                transcript_tail: None,
             },
             output,
         ))
@@ -1859,15 +1877,29 @@ impl Session {
     }
     fn prepare_native_audio(&mut self) {
         let pcm = self.vad.pcm.clone();
+        let now = self.born.elapsed().as_millis() as u64;
+        let start_ms = now.saturating_sub(pcm.len() as u64 / 24);
+        let end_ms = now.saturating_sub(self.vad.quiet).max(start_ms);
         self.interrupt();
         let content = json!([{"type":"input_audio","input_audio":{"data":B64.encode(wav(&pcm)),"format":"wav"}}]);
         let mut messages = self.messages();
         messages.push(json!({"role":"user","content":content}));
         let stream_id = self.start_text_stream(Purpose::User);
         let (p, tx, revision) = (self.p.clone(), self.h.tx.clone(), self.revision);
+        let (done, transcript_ready) = tokio::sync::oneshot::channel();
+        let transcription = p.c.native_audio_transcripts.then_some(NativeTranscription {
+            pcm,
+            start_ms,
+            end_ms,
+            done,
+        });
         self.assessment = Some(self.jobs.spawn(async move {
             if tx
-                .send(Input::AudioCommit { revision, content })
+                .send(Input::AudioCommit {
+                    revision,
+                    content,
+                    transcription,
+                })
                 .await
                 .is_err()
             {
@@ -1876,6 +1908,9 @@ impl Session {
             let reply = p
                 .complete_stream(messages, true, false, Some((tx.clone(), stream_id.clone())))
                 .await;
+            // Speech can stream immediately; delegation waits for the transcript event.
+            // A failed transcription also releases this barrier, without invented text.
+            let _ = transcript_ready.await;
             let _ = tx
                 .send(Input::StreamEnd {
                     id: stream_id,
@@ -1963,6 +1998,7 @@ impl Session {
                 ack: ack.clone(),
                 allowed: Arc::new(AtomicBool::new(true)),
                 played: Arc::new(AtomicBool::new(false)),
+                start_ms: None,
                 ready: Instant::now()
                     + Duration::from_millis(if ack.is_some() {
                         self.p.c.ack_grace_ms
@@ -2457,8 +2493,9 @@ impl Session {
             }
             Input::FirstAudio { epoch, id } => {
                 if epoch == self.epoch
-                    && let Some(u) = self.inflight.get(&id)
+                    && let Some(u) = self.inflight.get_mut(&id)
                 {
+                    u.start_ms = Some(self.born.elapsed().as_millis() as u64);
                     self.journal.write("audio.first_frame",json!({"utterance":id,"epoch":epoch,"ready_to_audio_ms":u.ready.elapsed().as_millis(),"offset_ms":self.born.elapsed().as_millis()}));
                 }
             }
@@ -2477,7 +2514,28 @@ impl Session {
                     }
                 }
             }
-            Input::AudioCommit { revision, content } => {
+            Input::Transcript {
+                text,
+                start_ms,
+                end_ms,
+                done,
+            } => {
+                // These are accepted input turns, even if speech was later interrupted.
+                match text {
+                    Ok(text) if !text.is_empty() => self.emit(
+                        "session.input_transcript.delta",
+                        json!({"delta":text,"start_ms":start_ms,"end_ms":end_ms}),
+                    ),
+                    Ok(_) => {}
+                    Err(_) => self.fail(err("transcription")),
+                }
+                let _ = done.send(());
+            }
+            Input::AudioCommit {
+                revision,
+                content,
+                transcription,
+            } => {
                 if revision == self.revision {
                     self.committed = Some((self.epoch, revision));
                     self.vad.reset();
@@ -2496,7 +2554,31 @@ impl Session {
                             }
                         }
                     }
-                    self.emit("session.input_transcript.delta",json!({"delta":"[Audio input — native understanding; no transcript]","native_audio":true,"end_ms":self.born.elapsed().as_millis() as u64}));
+                    if let Some(work) = transcription {
+                        let (p, tx) = (self.p.clone(), self.h.tx.clone());
+                        let previous = self.transcript_tail.take();
+                        let (ordered, tail) = tokio::sync::oneshot::channel();
+                        self.transcript_tail = Some(tail);
+                        // Independent of the response handle: barge-in must not erase a
+                        // committed user's transcript. Completion order follows audio order.
+                        self.jobs.spawn(async move {
+                            let text = p.transcribe(&work.pcm).await;
+                            if let Some(previous) = previous {
+                                let _ = previous.await;
+                            }
+                            let _ = tx
+                                .send(Input::Transcript {
+                                    text,
+                                    start_ms: work.start_ms,
+                                    end_ms: work.end_ms,
+                                    done: work.done,
+                                })
+                                .await;
+                            let _ = ordered.send(());
+                        });
+                    } else {
+                        self.emit("session.input_transcript.delta",json!({"delta":"[Audio input — native understanding; no transcript]","native_audio":true,"end_ms":self.born.elapsed().as_millis() as u64}));
+                    }
                     self.last_activity = Instant::now();
                 }
             }
@@ -2581,7 +2663,8 @@ impl Session {
                     self.last_activity = Instant::now();
                     self.active_speech = None;
                     self.speaking.clear();
-                    self.emit("session.output_transcript.delta",json!({"delta":format!("{text} "),"end_ms":self.born.elapsed().as_millis() as u64}));
+                    let end_ms = self.born.elapsed().as_millis() as u64;
+                    self.emit("session.output_transcript.delta",json!({"delta":format!("{text} "),"start_ms":u.start_ms.unwrap_or(end_ms),"end_ms":end_ms}));
                 }
             }
         }
@@ -2693,6 +2776,7 @@ async fn health(State(app): State<App>) -> Json<Value> {
         json!({"status":"ok","service":"local-live-rust","version":env!("CARGO_PKG_VERSION"),
     "active_sessions":app.sessions.lock().await.values().filter(|h|!h.closed.load(Ordering::Acquire)).count(),
     "compatibility":"OpenAI Live client-delegation subset","transports":["websocket","webrtc"],"asr":if app.config.native_audio_in {"native-audio"} else {"turn-based"},
+    "input_transcripts":!app.config.native_audio_in||app.config.native_audio_transcripts,
     "turn_speculation":!app.config.native_audio_in,"contextual_interruptions":!app.config.native_audio_in||app.config.native_interruption_check,"native_interruption_check":app.config.native_audio_in&&app.config.native_interruption_check,"explicit_result_chunks":false,"startup_greeting":app.config.startup_greeting,
     "task_keepalives":app.config.task_update_seconds>0.0,"recording_storage":false,
     "conversation_logging":!app.config.conversation_log_dir.is_empty()&&!app.config.conversation_log_owners.is_empty(),
@@ -3767,6 +3851,7 @@ mod tests {
             history: 0,
             ack: None,
             ready: Instant::now(),
+            start_ms: None,
             allowed: Arc::new(AtomicBool::new(true)),
             played: Arc::new(AtomicBool::new(false)),
         };
@@ -3788,16 +3873,21 @@ mod tests {
     }
     #[tokio::test]
     async fn websocket_roundtrip_delegation_result_and_dedup() {
-        websocket_roundtrip(false).await;
+        websocket_roundtrip(false, false).await;
     }
     #[tokio::test]
     async fn native_audio_roundtrip_bypasses_stt_and_preserves_delegation() {
-        websocket_roundtrip(true).await;
+        websocket_roundtrip(true, false).await;
     }
-    async fn websocket_roundtrip(native: bool) {
+    #[tokio::test]
+    async fn native_audio_transcribes_before_delegation_without_text_in_model_input() {
+        websocket_roundtrip(true, true).await;
+    }
+    async fn websocket_roundtrip(native: bool, transcripts: bool) {
         let (mut c, mock, provider) = mock_server(false).await;
         c.native_audio_in = native;
-        if native {
+        c.native_audio_transcripts = transcripts;
+        if native && !transcripts {
             c.stt_url = "http://127.0.0.1:1/no-asr".into();
             c.decision_url.clear();
         }
@@ -3841,12 +3931,20 @@ mod tests {
         ))
         .await
         .unwrap();
+        let mut transcript_seen = false;
         let result = timeout(Duration::from_secs(5), async {
             loop {
                 let m = ws.next().await.unwrap().unwrap();
                 let v: Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
                 assert_ne!(v["type"], "error", "{v}");
+                if transcripts && v["type"] == "session.input_transcript.delta" {
+                    assert_eq!(v["delta"], "What is the weather at home?");
+                    assert!(v["start_ms"].as_u64().unwrap() <= v["end_ms"].as_u64().unwrap());
+                    assert!(!transcript_seen);
+                    transcript_seen = true;
+                }
                 if v["type"] == "session.delegation.created" {
+                    assert!(!transcripts || transcript_seen);
                     break v;
                 }
             }
@@ -3910,6 +4008,71 @@ mod tests {
         provider.abort();
     }
     #[tokio::test]
+    async fn committed_transcription_survives_barge_in_and_preserves_order() {
+        let (mut c, _, server) = mock_server(false).await;
+        c.native_audio_in = true;
+        c.native_audio_transcripts = true;
+        let p = Providers::new(Arc::new(c)).unwrap();
+        let (mut s, _) = Session::new("default".into(), json!({}), p, false).unwrap();
+        let mut events = s.h.events.subscribe();
+        let (release, previous) = tokio::sync::oneshot::channel();
+        s.transcript_tail = Some(previous);
+        let mut barriers = vec![];
+        for start_ms in [100, 200] {
+            let (done, ready) = tokio::sync::oneshot::channel();
+            barriers.push(ready);
+            s.handle_input(Input::AudioCommit { revision: 0,
+                content: json!([{"type":"input_audio","input_audio":{"data":"audio","format":"wav"}}]),
+                transcription: Some(NativeTranscription { pcm: vec![0; 240], start_ms,
+                    end_ms: start_ms + 10, done }),
+            });
+        }
+        s.interrupt();
+        s.revision += 1;
+        // Transcript workers are independent of cancelled response generations.
+        release.send(()).unwrap();
+        for expected in [100, 200] {
+            let input = timeout(Duration::from_secs(2), s.rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(input, Input::Transcript { .. }));
+            s.handle_input(input);
+            let v = events.try_recv().unwrap();
+            // interrupt emits audio-cleared before transcript events.
+            let v = if v["type"] == "session.output_audio.cleared" {
+                events.try_recv().unwrap()
+            } else {
+                v
+            };
+            assert_eq!(v["type"], "session.input_transcript.delta");
+            assert_eq!(v["start_ms"], expected);
+        }
+        for barrier in barriers {
+            barrier.await.unwrap();
+        }
+        assert!(s.history.iter().all(|v| v["content"].is_array()));
+        server.abort();
+    }
+    #[tokio::test]
+    async fn transcript_failure_releases_generation_without_fake_text() {
+        let mut s = session();
+        let mut events = s.h.events.subscribe();
+        let (done, ready) = tokio::sync::oneshot::channel();
+        s.handle_input(Input::Transcript {
+            text: Err(err("provider_http")),
+            start_ms: 0,
+            end_ms: 100,
+            done,
+        });
+        ready.await.unwrap();
+        let v = events.try_recv().unwrap();
+        assert_eq!(v["type"], "error");
+        assert_eq!(v["error"]["code"], "transcription");
+        assert!(events.try_recv().is_err());
+        assert!(s.history.is_empty());
+    }
+    #[tokio::test]
     async fn native_audio_history_is_bounded_and_stale_audio_is_rejected() {
         let mut s = session();
         let content =
@@ -3917,12 +4080,14 @@ mod tests {
         s.handle_input(Input::AudioCommit {
             revision: 1,
             content: content.clone(),
+            transcription: None,
         });
         assert!(s.history.is_empty());
         for _ in 0..6 {
             s.handle_input(Input::AudioCommit {
                 revision: 0,
                 content: content.clone(),
+                transcription: None,
             });
         }
         assert_eq!(
@@ -4000,6 +4165,7 @@ mod tests {
             history: 0,
             ack: None,
             ready: Instant::now(),
+            start_ms: None,
             allowed: Arc::new(AtomicBool::new(true)),
             played: Arc::new(AtomicBool::new(false)),
         };

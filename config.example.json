@@ -23,5 +23,6 @@
   "conversation_log_dir": "",
   "conversation_log_owners": [],
   "native_audio_in": false,
+  "native_audio_transcripts": false,
   "native_interruption_check": true
 }
