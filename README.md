@@ -19,7 +19,8 @@ Provider adapters support OpenAI-style chat completions, multipart WAV transcrip
 streaming WAV speech output, and an optional decision endpoint. The tested speech
 providers are Parakeet and Pocket TTS. Experimental `native_audio_in` sends audio
 directly to a compatible multimodal chat model instead of ASR. It has no real input
-transcript and omits transcript-based turn/interruption decisions.
+transcript and omits transcript-based turn-completion decisions. Native audio has
+a bounded audio interruption check while the assistant speaks.
 
 ## Build and run
 
@@ -64,12 +65,16 @@ Supported protocol (OpenAI Live CLIENT-DELEGATION SUBSET, not full Realtime)
     session.thinking.append, session.commentary.append, session.instructions.append.
   Appends carry content, optional delegation_id, and preferably unique event_id.
   A delegation ID must belong to this session. Null means unassociated commentary.
-  Commentary is verified speakable result text and streams directly through TTS;
-    progress is an observation added to model context. New feedback is considered
-    for a natural spoken update when idle; the model may summarize it or stay silent.
-    This also works without a delegation_id. New feedback is independent of the
-    timed keepalive limit. Repeated identical observations do not trigger more speech.
-    Feedback never goes directly to TTS and never enables new tool calls.
+  Every commentary message is independent speakable context, including null
+    delegation_id. The model considers it without forced wording or guaranteed
+    playback. There is no chunk joining, completion marker or quiescence timer.
+    Bridges assemble agent results before sending complete passages; progress is
+    an observation added to model context. Thinking appends do not schedule a model
+    response or speech. Pending commentary is considered together at the next idle
+    point; no quiet-window timer or end marker is needed. Exact commentary duplicates
+    are suppressed per delegation and user turn, even with new event IDs.
+    Receiving context does not imply task completion. Backend observations supply
+    outcomes; the harness does not infer success from an append.
   Server emits session.started, session.input_transcript.delta,
     session.output_transcript.delta, session.delegation.created (includes task),
     session.output_audio.delta (WS PCM), session.output_audio.cleared,
@@ -99,3 +104,46 @@ Supported protocol (OpenAI Live CLIENT-DELEGATION SUBSET, not full Realtime)
 
 The Signal/Hermes transport bridge, production configuration, deployment records,
 recordings, binaries, and private conversation logs are not included.
+
+## Task results and spoken text
+
+Send independently meaningful text in `session.commentary.append`, with a nullable
+`delegation_id` and a unique `event_id`. The existing local bound is 2,000
+characters/8,000 bytes per message, with 16,000 bytes of observations per task;
+this is not exact enforcement of OpenAI's 500-token limit. The bridge uses an approximate English-sized budget, not exact token counting. This update aligns commentary behavior, not the
+entire GPT-Live API surface.
+
+Speech preprocessing removes fenced code, image markup, URL targets/bare URLs,
+HTML tags and Markdown formatting. Link labels and ordinary Unicode prose remain.
+Commentary is independently usable context, not an output token stream. The voice
+model may rephrase, summarize or omit redundant content; acceptance does not
+promise verbatim speech or completed playback. Null-delegation commentary follows
+the same model-mediated path. Pending messages are grouped in arrival order for one model consideration when idle.
+Messages arriving after that snapshot can trigger a later consideration.
+Interruptions suppress queued narration while retaining observations in context.
+`session.result.append` is no longer supported; no `final` or `chunk_index` is needed.
+The legacy `result_summary_chars` configuration is ignored.
+
+The Signal bridge waits for Hermes `run.completed`, then sends completed passages
+using `session.commentary.append`. It uses a 2,000 UTF-8-byte budget per passage, roughly 500 tokens for ordinary
+English; this is not a guarantee of OpenAI token-limit compliance for other text.
+Oversized answers retain the existing bounded, explicitly labeled truncation.
+
+Thinking updates are silent context for later responses. Commentary asks for a
+natural update; redundant information may yield silence. Generic timed keepalives
+remain bounded for tasks with no backend observations. Appends do not infer task
+completion. Prompts do not guarantee useful wording.
+`native_interruption_check` defaults on: while speaking, audio with at most 1.2 seconds of voiced input is briefly
+transcribed by the same model (1.2-second timeout). Only clear passive phrases such
+as “uh-huh” or “keep going” resume playback. Yes/no, substantive or unclear text,
+errors and timeout interrupt. This narrow English backchannel list deliberately
+favors not missing requests. The temporary transcript is neither stored nor logged. Questions containing `?`, longer speech, and forced turns bypass the
+filter. Recognized backchannels resume existing playback; VAD filters brief noise spikes.
+New audio invalidates
+stale assessments. This is not acoustic echo cancellation or a reliability guarantee.
+
+Metadata logs include generation IDs, finish reasons, first-text/total LLM time,
+TTS semaphore/header/first-PCM timing, first audio transport handoff, result decisions
+and interruption assessments. Transport handoff does not prove speaker playback.
+No microphone audio is persisted; existing optional conversation-text logging and
+owner restrictions still apply. No new model, dependency or tool-retry policy.
