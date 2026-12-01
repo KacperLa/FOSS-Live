@@ -1,10 +1,10 @@
 # FOSS-Live
 
 A compact Rust voice API connecting speech recognition, a tool-capable chat model,
-and streaming speech synthesis to an external agent. Application code and synthetic
-tests live in `src/main.rs`.
+and streaming speech synthesis to an external agent. Production code lives in `src/main.rs`; synthetic regression tests live in
+`src/tests.rs`.
 
-This implements an **OpenAI Live client-delegation subset**, not the complete OpenAI
+This implements an **OpenAI Live client-delegation and Responses function-delegation subset**, not the complete OpenAI
 Realtime API or a drop-in replacement for every Realtime client.
 
 ## How it works
@@ -12,7 +12,9 @@ Realtime API or a drop-in replacement for every Realtime client.
 Audio arrives over WebRTC (Opus) or WebSocket (PCM). Voice activity and optional
 decision checks determine turn completion and interruptions. The chat model streams
 completed sentences to TTS and can call `delegate_to_agent({"task":"..."})`.
-Your client executes that task with its own agent and sends progress/results back.
+In client mode, your client executes that task with its own agent and sends progress/results back.
+In Responses mode, the server runs the delegated model through the configured provider’s
+Responses endpoint; your application executes registered functions and returns their results.
 This server does not execute shell commands, browse, or control devices itself.
 
 Provider adapters support OpenAI-style chat completions, multipart WAV transcription,
@@ -46,9 +48,11 @@ The script also enforces a conservative 200 KB limit on the main source file.
 
 See [Building agent tasks from Live conversation events](docs/client-delegation.md)
 for transcript handling, contextual agent requests, progress, and recovery.
+See [Responses delegation and registered functions](docs/responses-delegation.md)
+for the backend tool registration and continuation flow.
 
 ```text
-Supported protocol (OpenAI Live CLIENT-DELEGATION SUBSET, not full Realtime)
+Supported protocol (OpenAI Live subset, not full Realtime)
   GET /health
   POST /v1/live/sessions           WebRTC SDP offer -> 201 answer
   WS /v1/live/sessions             session.start, then PCM16LE mono 24 kHz
@@ -61,12 +65,14 @@ Supported protocol (OpenAI Live CLIENT-DELEGATION SUBSET, not full Realtime)
   Session creation takes {session:{...},transport:{type:"webrtc",sdp:"..."}}.
   Model aliases local-live/gpt-live-1 select the local pipeline, never a cloud API.
   Session fields: instructions, input text history, audio format/output voice,
-    delegation:{type:"client"}, and optional client.data_channel event allowlists.
+    delegation:{type:"client"} (also null/default) or Responses delegation,
+    and optional client.data_channel event allowlists.
   Only the configured voice is accepted. PCM 24k is the internal media format.
   WebRTC negotiates Opus and carries events on the oai-events data channel.
 
   Commands: session.input_audio.append (WebSocket primary only, base64 "audio"),
-    session.input_audio.mute/unmute, session.close,
+    session.input_audio.mute/unmute, session.close, session.update,
+    response.item.create and response.create (Responses mode),
     session.thinking.append, session.commentary.append, session.instructions.append.
   Appends carry content, optional delegation_id, and preferably unique event_id.
   A delegation ID must belong to this session. Null means unassociated commentary.
@@ -83,7 +89,7 @@ Supported protocol (OpenAI Live CLIENT-DELEGATION SUBSET, not full Realtime)
   Server emits session.started, session.input_transcript.delta,
     session.output_transcript.delta, session.delegation.created (includes task),
     session.output_audio.delta (WS PCM), session.output_audio.cleared,
-    append acknowledgements, error, session.closed.
+    response.event (Responses mode), session.updated, append acknowledgements, error, session.closed.
   Captions mark transport delivery, not proof a person heard the audio.
   Clients MUST flush their own playback queue on session.output_audio.cleared.
   Data-channel allowlists never widen server-side permissions. Sidebands cannot
@@ -173,3 +179,9 @@ that missing input explicitly. Committed transcriptions survive barge-in and emi
 in input order; closing the session cancels them. Suppressed noise/backchannels
 are not transcribed. No WAV/audio is persisted. When existing conversation-text
 logging is enabled for the session owner, real input transcripts are now included.
+
+Waiting behavior: timed generic task updates are disabled by default
+(`task_update_seconds: 0`). Backend commentary and user status questions still
+receive responses. Small talk may continue while work is pending, without
+repeated task reminders or duplicate delegation. Operators can explicitly
+re-enable the existing timer if needed.
