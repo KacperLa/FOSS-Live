@@ -932,9 +932,10 @@ async fn playback_discards_old_epochs_and_preserves_pause() {
     let mut s = session();
     let mut events = s.h.events.subscribe();
     let (tx, rx) = mpsc::channel(10);
+    let (audio_tx, mut audio_rx) = mpsc::channel(10);
     s.epoch = 1;
     s.gate(true);
-    let play = tokio::spawn(playback(s.h.clone(), rx, None));
+    let play = tokio::spawn(playback(s.h.clone(), rx, PlaybackOutput::Ws(audio_tx)));
     let frame = |epoch| Audio {
         epoch,
         utterance: "u".into(),
@@ -946,14 +947,17 @@ async fn playback_discards_old_epochs_and_preserves_pause() {
     tx.send(frame(0)).await.unwrap();
     tx.send(frame(1)).await.unwrap();
     tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(audio_rx.try_recv().is_err());
     assert!(events.try_recv().is_err());
     s.gate(false);
-    let v = timeout(Duration::from_secs(1), events.recv())
+    let v = timeout(Duration::from_secs(1), audio_rx.recv())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(v["epoch"], 1);
     assert_eq!(v["type"], "session.output_audio.delta");
+    // Audio frames stay off the shared control/sideband broadcast channel.
+    assert!(events.try_recv().is_err());
     s.h.cancel.cancel();
     play.await.unwrap();
 }
@@ -1262,7 +1266,12 @@ async fn real_webrtc_audio_and_restricted_sideband_roundtrip() {
         .unwrap();
     timeout(Duration::from_secs(2), async {
         loop {
-            if sessions.lock().await[sid].closed.load(Ordering::Acquire) {
+            if sessions
+                .lock()
+                .await
+                .get(sid)
+                .is_none_or(|h| h.closed.load(Ordering::Acquire))
+            {
                 break;
             }
             tokio::task::yield_now().await;
@@ -1770,4 +1779,371 @@ async fn backend_later_calls_require_a_new_continuation() {
     assert_eq!(requests.lock().await.len(), 2);
     assert!(s.backend.active.is_none());
     server.abort();
+}
+
+#[test]
+fn clean_preserves_math_and_comparisons_while_stripping_html() {
+    assert_eq!(
+        clean("If temperature < 20, turn on the heater."),
+        "If temperature < 20, turn on the heater."
+    );
+    assert_eq!(clean("Check 3 < 5 and 7 > 4."), "Check 3 < 5 and 7 > 4.");
+    assert_eq!(clean("x<5 stays intact."), "x<5 stays intact.");
+    assert_eq!(
+        clean("Hello <b>World</b> <!-- note --> <span class=\"pending"),
+        "Hello World"
+    );
+}
+
+#[tokio::test]
+async fn noise_and_backchannel_preserve_non_user_generation() {
+    let mut s = session();
+    s.started = true;
+    let id = s.start_text_stream(Purpose::Commentary("[\"Lights off\"]".into()));
+    for _ in 0..4 {
+        s.pcm(vec![1000; FRAME]);
+    }
+    assert!(s.vad.active);
+    assert!(s.revision > 0);
+    for _ in 0..8 {
+        s.pcm(vec![0; FRAME]);
+    }
+    assert!(!s.vad.active);
+    s.handle_input(Input::TextDelta {
+        id: id.clone(),
+        text: "The lights are off.".into(),
+    });
+    s.handle_input(Input::StreamEnd {
+        id,
+        reply: Ok(reply("The lights are off.", None)),
+    });
+    assert_eq!(s.queue.len(), 1);
+    assert_eq!(s.queue[0].text, "The lights are off.");
+
+    // Non-native backchannel while a greeting is streaming also preserves it.
+    let id2 = s.start_text_stream(Purpose::Greeting);
+    s.vad.active = true;
+    s.revision += 1;
+    s.gate(true);
+    let rev = s.revision;
+    s.handle_input(Input::Heard {
+        revision: rev,
+        text: "uh-huh".into(),
+        verdict: "backchannel".into(),
+    });
+    assert!(!s.vad.active);
+    s.handle_input(Input::TextDelta {
+        id: id2.clone(),
+        text: "Still here.".into(),
+    });
+    s.handle_input(Input::StreamEnd {
+        id: id2,
+        reply: Ok(reply("Still here.", None)),
+    });
+    assert_eq!(s.queue.len(), 2);
+    assert_eq!(s.queue[1].text, "Still here.");
+}
+
+#[tokio::test]
+async fn streamed_tool_ack_is_tagged_and_suppressed_by_fast_result() {
+    let mut c = config();
+    c.ack_grace_ms = 250;
+    let (mut s, _) = Session::new(
+        "default".into(),
+        json!({}),
+        Providers::new(Arc::new(c)).unwrap(),
+        false,
+    )
+    .unwrap();
+    s.committed = Some((0, 0));
+    let id = s.start_text_stream(Purpose::User);
+    s.handle_input(Input::TextDelta {
+        id: id.clone(),
+        text: "Checking the weather. One moment".into(),
+    });
+    assert_eq!(s.queue.len(), 1);
+    assert!(s.queue[0].ack.is_none());
+    s.handle_input(Input::StreamEnd {
+        id,
+        reply: Ok(reply(
+            "Checking the weather. One moment",
+            Some(call("Get weather")),
+        )),
+    });
+    let task_id = s.tasks.keys().next().unwrap().clone();
+    assert_eq!(s.queue.len(), 2);
+    assert!(s.queue.iter().all(|u| u.ack.as_deref() == Some(&task_id)));
+    assert!(s.queue.iter().all(|u| u.ready > Instant::now()));
+    s.command(
+        json!({"type":"session.commentary.append","delegation_id":task_id,"content":"It is 22C."}),
+        false,
+    )
+    .unwrap();
+    assert!(s.queue.is_empty());
+}
+
+#[tokio::test]
+async fn backend_sse_tolerates_missing_trailing_blank_line() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = Router::new().route(
+        "/v1/responses",
+        post(|| async {
+            let created = json!({"type":"response.created","response":{"id":"resp_eof","status":"in_progress"}});
+            let item = json!({"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done."}]}});
+            let done = json!({"type":"response.completed","response":{"id":"resp_eof","status":"completed"}});
+            // Omit trailing blank line after the terminal event.
+            let body = format!("data: {created}\n\ndata: {item}\n\ndata: {done}\n");
+            ([("content-type", "text/event-stream")], body).into_response()
+        }),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let mut c = config();
+    c.llm_url = format!("http://{addr}/v1/chat/completions");
+    let (mut s, _) = Session::new(
+        "default".into(),
+        json!({"delegation":backend_settings()}),
+        Providers::new(Arc::new(c)).unwrap(),
+        false,
+    )
+    .unwrap();
+    s.command(json!({"type":"response.create"}), false).unwrap();
+    pump_backend(&mut s).await;
+    assert!(s.backend.active.is_none());
+    assert_eq!(s.tasks.values().next().unwrap().state, "completed");
+    assert_eq!(s.results.front().unwrap().text, "Done.");
+    server.abort();
+}
+
+#[tokio::test]
+async fn backend_multibyte_output_truncates_within_commentary_byte_limit() {
+    let mut s = backend_session();
+    let mut events = s.h.events.subscribe();
+    let task_id = "del_utf8".to_owned();
+    s.tasks.insert(
+        task_id.clone(),
+        Task {
+            id: task_id.clone(),
+            task: "Summarize".into(),
+            state: "pending".into(),
+            update: String::new(),
+            result: String::new(),
+            updates: 0,
+        },
+    );
+    let big = "ą".repeat(8000); // 16,000 bytes, or 4-byte emoji:
+    let emoji = "😀".repeat(6000); // 24,000 bytes (> 16,000)
+    assert!(truncate_utf8(&big, 8000, 15_000).len() <= 15_000);
+    s.backend.active = Some(BackendRun {
+        task: task_id.clone(),
+        generation: "gen1".into(),
+        response_id: "resp1".into(),
+        input: vec![],
+        output: vec![json!({"type":"message","content":[{"type":"output_text","text":emoji}]})],
+        pending: BTreeMap::new(),
+        running: true,
+        continuation: false,
+        announced: true,
+        terminal: "response.completed".into(),
+        bytes: 0,
+        settings: Value::Null,
+        worker: None,
+        waiting_since: None,
+    });
+    s.backend_done("gen1", Ok(()));
+    assert!(s.backend.active.is_none());
+    assert_eq!(s.tasks[&task_id].state, "completed");
+    assert!(!s.results.is_empty());
+    assert!(s.tasks[&task_id].result.len() <= 15_000);
+    while let Ok(v) = events.try_recv() {
+        assert_ne!(v["type"], "error", "{v}");
+    }
+}
+
+#[tokio::test]
+async fn backend_tool_timeout_unblocks_queued_tasks() {
+    let (mut s, requests, server) = backend_fixture().await;
+    s.started = true;
+    s.command(json!({"type":"response.create"}), false).unwrap();
+    pump_backend(&mut s).await;
+    assert_eq!(requests.lock().await.len(), 1);
+    let first_task = s.backend.active.as_ref().unwrap().task.clone();
+    s.tasks.insert(
+        "del_next".into(),
+        Task {
+            id: "del_next".into(),
+            task: "Next task".into(),
+            state: "pending".into(),
+            update: String::new(),
+            result: String::new(),
+            updates: 0,
+        },
+    );
+    s.backend
+        .queued
+        .push_back(("del_next".into(), "Run next".into()));
+    s.backend.active.as_mut().unwrap().waiting_since =
+        Some(Instant::now() - BACKEND_TOOL_TIMEOUT - Duration::from_secs(1));
+    s.tick();
+    assert_eq!(s.tasks[&first_task].state, "failed");
+    assert_eq!(s.backend.active.as_ref().unwrap().task, "del_next");
+    pump_backend(&mut s).await;
+    assert_eq!(requests.lock().await.len(), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn backend_validates_reasoning_text_and_allows_unsetting_optional_fields() {
+    let mut c = config();
+    c.llm_url = "http://127.0.0.1:1/v1/chat/completions".into();
+    for bad in [
+        json!({"reasoning":"high"}),
+        json!({"text":"plain"}),
+        json!({"reasoning":123}),
+    ] {
+        let mut d = backend_settings();
+        for (k, v) in bad.as_object().unwrap() {
+            d["responses"][k] = v.clone();
+        }
+        assert!(response_settings(&d, &c).is_err(), "{d}");
+    }
+    let mut ok = backend_settings();
+    ok["responses"]["reasoning"] = json!({"effort":"low"});
+    ok["responses"]["text"] = json!({"format":{"type":"text"}});
+    assert!(response_settings(&ok, &c).is_ok());
+
+    let mut s = backend_session();
+    s.command(
+        json!({"type":"session.update","session":{"delegation":{"type":"responses","responses":{"instructions":null}}}}),
+        false,
+    )
+    .unwrap();
+    assert!(
+        s.backend
+            .settings
+            .as_ref()
+            .unwrap()
+            .get("instructions")
+            .is_none()
+    );
+    assert!(
+        s.command(
+            json!({"type":"response.item.create","extra":true,"item":{"type":"function_call_output","call_id":"c","output":"ok"}}),
+            false
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn diagnostics_pending_tasks_excludes_completed_and_failed() {
+    let mut s = session();
+    for (id, state) in [
+        ("t1", "pending"),
+        ("t2", "completed"),
+        ("t3", "failed"),
+        ("t4", "working"),
+    ] {
+        s.tasks.insert(
+            id.into(),
+            Task {
+                id: id.into(),
+                task: "x".into(),
+                state: state.into(),
+                update: String::new(),
+                result: String::new(),
+                updates: 0,
+            },
+        );
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    s.handle_input(Input::Inspect(tx));
+    let info = rx.await.unwrap();
+    assert_eq!(info["pending_tasks"], 2);
+}
+
+#[test]
+fn config_accepts_legacy_fields_and_validates_ice_servers() {
+    let raw = json!({
+        "api_key": "a".repeat(40),
+        "llm_url": "http://127.0.0.1:8080/v1/chat/completions",
+        "stt_url": "http://127.0.0.1:8081/v1/audio/transcriptions",
+        "tts_url": "http://127.0.0.1:8082/v1/audio/speech",
+        "delegation_guard": false,
+        "result_summary_chars": 400,
+        "ice_servers": [{"urls": ["stun:stun.example.org:3478"]}]
+    });
+    let c: Config = serde_json::from_value(raw).unwrap();
+    c.validate().unwrap();
+    let mut bad = c.clone();
+    bad.ice_servers = vec![IceServer {
+        urls: vec!["http://not-ice".into()],
+        username: String::new(),
+        credential: String::new(),
+    }];
+    assert!(bad.validate().is_err());
+}
+
+#[test]
+fn journal_redacts_escaped_and_project_llm_secrets_and_audit_writes() {
+    let dir = env::temp_dir().join(format!("foss_live_test_{}", Uuid::new_v4().simple()));
+    let mut c = config();
+    c.llm_key = r#"sec"ret\key"#.into();
+    c.project_llms.insert(
+        "other".into(),
+        Override {
+            llm_key: Some("other_project_secret_key".into()),
+            ..Default::default()
+        },
+    );
+    c.conversation_log_dir = dir.to_string_lossy().into_owned();
+    c.conversation_log_owners = vec!["default".into()];
+    let mut j = Journal::new(&c, "default", "sid1");
+    assert!(j.enabled() && j.healthy());
+    j.write(
+        "test",
+        json!({"a": r#"sec"ret\key"#, "b": "other_project_secret_key"}),
+    );
+    drop(j);
+    let content = fs::read_to_string(dir.join("sid1.jsonl")).unwrap();
+    assert!(!content.contains("ret"));
+    assert!(!content.contains("other_project_secret_key"));
+    assert!(content.contains("[redacted]"));
+
+    let audit_path = dir.join("audit.jsonl");
+    write_audit_line(audit_path.to_str().unwrap(), r#"{"ok":true}"#).unwrap();
+    assert!(fs::read_to_string(&audit_path).unwrap().contains("ok"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn app_prunes_closed_sessions_and_rejects_during_shutdown() {
+    let app = App::new(config()).unwrap();
+    let (h, _) = app
+        .create("default".into(), json!({}), false)
+        .await
+        .unwrap();
+    let sid = h.id.clone();
+    h.close("close_requested").await;
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if !app.sessions.lock().await.contains_key(&sid) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    app.shutdown.cancel();
+    assert_eq!(
+        app.create("default".into(), json!({}), false)
+            .await
+            .err()
+            .unwrap()
+            .0,
+        "shutting_down"
+    );
 }

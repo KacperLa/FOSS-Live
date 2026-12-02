@@ -17,7 +17,7 @@
   "decision_url": "http://127.0.0.1:8083/v1/decisions",
   "decision_key": "",
   "decision_model": "decision",
-  "delegation_guard": false,
+  "ice_servers": [],
   "startup_greeting": true,
   "guard_log_path": "",
   "conversation_log_dir": "",
