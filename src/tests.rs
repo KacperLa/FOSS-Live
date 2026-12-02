@@ -2147,3 +2147,262 @@ async fn app_prunes_closed_sessions_and_rejects_during_shutdown() {
         "shutting_down"
     );
 }
+
+#[tokio::test]
+async fn messages_keep_static_prefix_for_kv_cache_across_tasks_and_events() {
+    let mut s = session();
+    s.history.push(json!({"role":"user","content":"Hi there"}));
+    let prefix_before = s.messages()[0].clone();
+    assert_eq!(s.messages().len(), 2);
+    assert_eq!(s.messages()[1]["content"], "Hi there");
+
+    result_task(&mut s);
+    s.feedback.insert("task".into(), "Checking sensor".into());
+    s.commentary_context.push_back("Lights are off.".into());
+    let after = s.messages();
+    assert_eq!(after[0], prefix_before);
+    assert_eq!(after[1]["content"], "Hi there");
+    assert_eq!(after.len(), 3);
+    assert!(
+        after[2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Checking sensor")
+    );
+
+    let (c, mock, server) = mock_server(false).await;
+    let (mut s2, _) = Session::new(
+        "default".into(),
+        json!({}),
+        Providers::new(Arc::new(c)).unwrap(),
+        false,
+    )
+    .unwrap();
+    s2.history.push(json!({"role":"user","content":"Hello"}));
+    let static_sys = s2.messages()[0].clone();
+    s2.generate(Purpose::Commentary("[\"Done\"]".into()));
+    loop {
+        let i = timeout(Duration::from_secs(3), s2.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let done = matches!(i, Input::StreamEnd { .. });
+        s2.handle_input(i);
+        if done {
+            break;
+        }
+    }
+    let reqs = mock.requests.lock().await;
+    assert_eq!(reqs[0]["messages"][0], static_sys);
+    assert_eq!(reqs[0]["messages"][1]["content"], "Hello");
+    assert_eq!(reqs[0]["temperature"], json!(0.7));
+    server.abort();
+}
+
+#[tokio::test]
+async fn sentences_preserve_ellipses_and_numbered_items_and_emit_completed_tail() {
+    assert_eq!(
+        sentences("Hmm... let me check that. Sounds good!"),
+        vec!["Hmm... let me check that.", "Sounds good!"]
+    );
+    assert_eq!(
+        sentences("1. First item. 2. Second item."),
+        vec!["1. First item.", "2. Second item."]
+    );
+
+    let mut s = session();
+    s.committed = Some((0, 0));
+    let id = s.start_text_stream(Purpose::User);
+    // Completed single sentence ending with space flushes immediately without waiting for sentence 2.
+    s.handle_input(Input::TextDelta {
+        id: id.clone(),
+        text: "Hey there! ".into(),
+    });
+    assert_eq!(s.queue.len(), 1);
+    assert_eq!(s.queue[0].text, "Hey there!");
+    // Abbreviation with trailing space does not flush prematurely.
+    s.handle_input(Input::TextDelta {
+        id: id.clone(),
+        text: "Ask Dr. ".into(),
+    });
+    assert_eq!(s.queue.len(), 1);
+    s.handle_input(Input::TextFinal { id });
+    assert_eq!(s.queue.len(), 2);
+    assert_eq!(s.queue[1].text, "Ask Dr.");
+}
+
+#[tokio::test]
+async fn tts_pipelines_next_sentence_while_current_plays() {
+    let (c, mock, server) = mock_server(false).await;
+    let (mut s, _audio) = Session::new(
+        "default".into(),
+        json!({}),
+        Providers::new(Arc::new(c)).unwrap(),
+        false,
+    )
+    .unwrap();
+    s.history.push(json!({"role":"assistant","content":""}));
+    s.queue_text("First sentence. Second sentence. Third sentence.", 0, None)
+        .unwrap();
+    assert_eq!(s.queue.len(), 3);
+
+    s.admit_speech();
+    assert_eq!(s.inflight.len(), 1);
+    let first_id = s.active_speech.clone().unwrap();
+    assert_eq!(s.speaking, "First sentence.");
+
+    // Wait for first TTS synthesis to finish while playback has NOT yet delivered it.
+    let done = timeout(Duration::from_secs(3), s.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(done, Input::SpeechDone { .. }));
+    s.handle_input(done);
+    assert!(s.speech.is_none());
+    assert_eq!(s.active_speech.as_deref(), Some(first_id.as_str()));
+
+    // Second sentence prefetches immediately while first is still inflight!
+    s.admit_speech();
+    assert_eq!(s.inflight.len(), 2);
+    assert_eq!(s.queue.len(), 1);
+    assert_eq!(s.active_speech.as_deref(), Some(first_id.as_str()));
+
+    let done2 = timeout(Duration::from_secs(3), s.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    s.handle_input(done2);
+    // Bounded to 2 inflight utterances; third waits until first finishes playback.
+    s.admit_speech();
+    assert_eq!(s.inflight.len(), 2);
+    assert_eq!(s.queue.len(), 1);
+
+    let second_id = s.inflight.keys().find(|k| *k != &first_id).unwrap().clone();
+    s.handle_input(Input::Delivered {
+        epoch: 0,
+        id: first_id,
+        text: "First sentence.".into(),
+    });
+    s.handle_input(Input::FirstAudio {
+        epoch: 0,
+        id: second_id.clone(),
+    });
+    assert_eq!(s.active_speech.as_deref(), Some(second_id.as_str()));
+    assert_eq!(s.speaking, "Second sentence.");
+    assert_eq!(mock.tts.load(Ordering::Relaxed), 2);
+    s.jobs.abort_all();
+    server.abort();
+}
+
+#[tokio::test]
+async fn native_audio_trims_trailing_silence_and_speaks_before_slow_stt() {
+    let stt_gate = Arc::new(tokio::sync::Notify::new());
+    let stt_wait = stt_gate.clone();
+    let llm_seen_len = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_len = llm_seen_len.clone();
+    let router = Router::new()
+        .route(
+            "/llm",
+            post(move |Json(body): Json<Value>| {
+                let seen_len = seen_len.clone();
+                async move {
+                    let b64 = body["messages"]
+                        .as_array()
+                        .unwrap()
+                        .last()
+                        .unwrap()["content"][0]["input_audio"]["data"]
+                        .as_str()
+                        .unwrap();
+                    let wav_bytes = B64.decode(b64).unwrap();
+                    seen_len.store(wav_bytes.len(), Ordering::Relaxed);
+                    let stream = format!(
+                        "data: {}\n\ndata: [DONE]\n\n",
+                        json!({"choices":[{"delta":{"content":"Hey there!"},"finish_reason":"stop"}]})
+                    );
+                    ([("content-type", "text/event-stream")], stream).into_response()
+                }
+            }),
+        )
+        .route(
+            "/stt",
+            post(move || {
+                let stt_wait = stt_wait.clone();
+                async move {
+                    stt_wait.notified().await;
+                    Json(json!({"text":"Hi"}))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let mut c = config();
+    c.native_audio_in = true;
+    c.native_audio_transcripts = true;
+    c.llm_url = format!("{base}/llm");
+    c.stt_url = format!("{base}/stt");
+    let (mut s, _) = Session::new(
+        "default".into(),
+        json!({}),
+        Providers::new(Arc::new(c)).unwrap(),
+        false,
+    )
+    .unwrap();
+    s.started = true;
+    s.vad.active = true;
+    s.vad.voiced = 400;
+    s.vad.quiet = 600;
+    // 400ms voiced + 600ms trailing silence = 1000ms = 24,000 samples (48,044 WAV bytes untrimmed).
+    s.vad.pcm = vec![1000; 24 * 400];
+    s.vad.pcm.extend(vec![0; 24 * 600]);
+    s.prepare_native_audio();
+
+    // Non-tool reply completes and queues speech immediately even though STT is still blocked!
+    loop {
+        let i = timeout(Duration::from_secs(3), s.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let done = matches!(i, Input::StreamEnd { .. });
+        s.handle_input(i);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(s.queue.len(), 1);
+    assert_eq!(s.queue[0].text, "Hey there!");
+    // 480ms trimmed (600 - 120) -> ~520ms kept (~25,004 WAV bytes, well below 48,044 untrimmed).
+    let wav_len = llm_seen_len.load(Ordering::Relaxed);
+    assert!(
+        wav_len > 44 && wav_len < 30_000,
+        "unexpected wav_len={wav_len}"
+    );
+    stt_gate.notify_one();
+    s.jobs.abort_all();
+    server.abort();
+}
+
+#[test]
+fn config_validates_llm_temperature_and_defaults() {
+    let d = Config::default();
+    assert_eq!(d.silence_ms, 600);
+    assert_eq!(d.llm_temperature, Some(0.7));
+
+    let mut c = config();
+    c.llm_temperature = Some(2.5);
+    assert!(c.validate().is_err());
+    c.llm_temperature = Some(-0.1);
+    assert!(c.validate().is_err());
+    c.llm_temperature = Some(0.8);
+    c.project_llms.insert(
+        "other".into(),
+        Override {
+            llm_temperature: Some(0.4),
+            ..Default::default()
+        },
+    );
+    c.validate().unwrap();
+    assert_eq!(c.for_owner("project:other").llm_temperature, Some(0.4));
+}
