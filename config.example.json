@@ -6,7 +6,7 @@
   "llm_key": "",
   "llm_model": "your-tool-capable-model",
   "reasoning": "none",
-  "llm_temperature": 0.7,
+  "llm_temperature": 0.5,
   "llm_required_tool_choice": true,
   "stt_url": "http://127.0.0.1:8081/v1/audio/transcriptions",
   "stt_key": "",

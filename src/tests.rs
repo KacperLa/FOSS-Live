@@ -2195,7 +2195,7 @@ async fn messages_keep_static_prefix_for_kv_cache_across_tasks_and_events() {
     let reqs = mock.requests.lock().await;
     assert_eq!(reqs[0]["messages"][0], static_sys);
     assert_eq!(reqs[0]["messages"][1]["content"], "Hello");
-    assert_eq!(reqs[0]["temperature"], json!(0.7));
+    assert_eq!(reqs[0]["temperature"], json!(0.5));
     drop(reqs);
 
     // Tool-capable user turns omit the higher conversational temperature to preserve tool reliability.
@@ -2405,7 +2405,7 @@ async fn native_audio_trims_trailing_silence_and_speaks_before_slow_stt() {
 fn config_validates_llm_temperature_and_defaults() {
     let d = Config::default();
     assert_eq!(d.silence_ms, 800);
-    assert_eq!(d.llm_temperature, Some(0.7));
+    assert_eq!(d.llm_temperature, Some(0.5));
 
     let mut c = config();
     c.llm_temperature = Some(2.5);
@@ -2422,4 +2422,34 @@ fn config_validates_llm_temperature_and_defaults() {
     );
     c.validate().unwrap();
     assert_eq!(c.for_owner("project:other").llm_temperature, Some(0.4));
+}
+
+#[tokio::test]
+async fn task_context_distinguishes_observed_tasks_without_mutating_state() {
+    let mut s = session();
+    s.tasks.insert(
+        "del_1".into(),
+        Task {
+            id: "del_1".into(),
+            task: "Get news".into(),
+            state: "pending".into(),
+            update: String::new(),
+            result: String::new(),
+            updates: 0,
+        },
+    );
+    let before = json!(s.messages()).to_string();
+    assert!(before.contains("awaiting_update"));
+    assert!(!before.contains("Active tasks"));
+
+    s.command(
+        json!({"type":"session.commentary.append","delegation_id":"del_1","content":"Nothing was sent."}),
+        false,
+    )
+    .unwrap();
+    assert_eq!(s.tasks["del_1"].state, "pending");
+    let after = json!(s.messages()).to_string();
+    assert!(after.contains("observations_received"));
+    assert!(after.contains("Nothing was sent."));
+    assert!(!after.contains("awaiting_update"));
 }
