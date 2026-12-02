@@ -2196,6 +2196,23 @@ async fn messages_keep_static_prefix_for_kv_cache_across_tasks_and_events() {
     assert_eq!(reqs[0]["messages"][0], static_sys);
     assert_eq!(reqs[0]["messages"][1]["content"], "Hello");
     assert_eq!(reqs[0]["temperature"], json!(0.7));
+    drop(reqs);
+
+    // Tool-capable user turns omit the higher conversational temperature to preserve tool reliability.
+    s2.generate(Purpose::User);
+    loop {
+        let i = timeout(Duration::from_secs(3), s2.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let done = matches!(i, Input::StreamEnd { .. });
+        s2.handle_input(i);
+        if done {
+            break;
+        }
+    }
+    let reqs = mock.requests.lock().await;
+    assert!(reqs[1].get("temperature").is_none());
     server.abort();
 }
 
@@ -2387,7 +2404,7 @@ async fn native_audio_trims_trailing_silence_and_speaks_before_slow_stt() {
 #[test]
 fn config_validates_llm_temperature_and_defaults() {
     let d = Config::default();
-    assert_eq!(d.silence_ms, 600);
+    assert_eq!(d.silence_ms, 800);
     assert_eq!(d.llm_temperature, Some(0.7));
 
     let mut c = config();
