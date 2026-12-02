@@ -2195,10 +2195,12 @@ async fn messages_keep_static_prefix_for_kv_cache_across_tasks_and_events() {
     let reqs = mock.requests.lock().await;
     assert_eq!(reqs[0]["messages"][0], static_sys);
     assert_eq!(reqs[0]["messages"][1]["content"], "Hello");
-    assert_eq!(reqs[0]["temperature"], json!(0.5));
+    assert_eq!(reqs[0]["temperature"], json!(0.75));
+    assert_eq!(reqs[0]["top_p"], json!(0.92));
+    assert_eq!(reqs[0]["presence_penalty"], json!(0.4));
     drop(reqs);
 
-    // Tool-capable user turns omit the higher conversational temperature to preserve tool reliability.
+    // Tool-capable user turns stay conversational (capped at 0.65) with moderate presence penalty.
     s2.generate(Purpose::User);
     loop {
         let i = timeout(Duration::from_secs(3), s2.rx.recv())
@@ -2212,7 +2214,8 @@ async fn messages_keep_static_prefix_for_kv_cache_across_tasks_and_events() {
         }
     }
     let reqs = mock.requests.lock().await;
-    assert!(reqs[1].get("temperature").is_none());
+    assert_eq!(reqs[1]["temperature"], json!(0.65));
+    assert_eq!(reqs[1]["presence_penalty"], json!(0.25));
     server.abort();
 }
 
@@ -2404,8 +2407,8 @@ async fn native_audio_trims_trailing_silence_and_speaks_before_slow_stt() {
 #[test]
 fn config_validates_llm_temperature_and_defaults() {
     let d = Config::default();
-    assert_eq!(d.silence_ms, 800);
-    assert_eq!(d.llm_temperature, Some(0.5));
+    assert_eq!(d.silence_ms, 700);
+    assert_eq!(d.llm_temperature, Some(0.75));
 
     let mut c = config();
     c.llm_temperature = Some(2.5);
