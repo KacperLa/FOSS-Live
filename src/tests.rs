@@ -2632,3 +2632,98 @@ async fn silent_commentary_sentinel_is_suppressed_from_speech_and_history() {
         );
     }
 }
+
+#[tokio::test]
+async fn native_interruption_check_prefers_stt_and_falls_back_to_llm() {
+    let llm_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stt_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let llm_hits_c = llm_hits.clone();
+    let stt_hits_c = stt_hits.clone();
+    let router = Router::new()
+        .route(
+            "/llm",
+            post(move || {
+                let llm_hits = llm_hits_c.clone();
+                async move {
+                    llm_hits.fetch_add(1, Ordering::Relaxed);
+                    let stream = format!(
+                        "data: {}\n\ndata: [DONE]\n\n",
+                        json!({"choices":[{"delta":{"content":"Uh-huh."},"finish_reason":"stop"}]})
+                    );
+                    ([("content-type", "text/event-stream")], stream).into_response()
+                }
+            }),
+        )
+        .route(
+            "/stt",
+            post(move || {
+                let stt_hits = stt_hits_c.clone();
+                async move {
+                    stt_hits.fetch_add(1, Ordering::Relaxed);
+                    Json(json!({"text":"Mm-hmm."}))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    // With stt_url configured, backchannel check uses STT without hitting the LLM.
+    let mut c = config();
+    c.native_audio_in = true;
+    c.native_interruption_check = true;
+    c.llm_url = format!("{base}/llm");
+    c.stt_url = format!("{base}/stt");
+    let (mut s, _) = Session::new(
+        "default".into(),
+        json!({}),
+        Providers::new(Arc::new(c.clone())).unwrap(),
+        false,
+    )
+    .unwrap();
+    s.vad.active = true;
+    s.vad.voiced = 500;
+    s.vad.pcm = vec![1000; 24000];
+    s.candidate = "Season four is rolling out in cours.".into();
+    s.assess(false);
+    let msg = timeout(Duration::from_secs(3), s.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        msg,
+        Input::NativeVerdict { ref verdict, .. } if verdict == "backchannel"
+    ));
+    assert_eq!(stt_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(llm_hits.load(Ordering::Relaxed), 0);
+
+    // Without stt_url, it falls back to LLM transcription.
+    c.stt_url.clear();
+    let (mut s2, _) = Session::new(
+        "default".into(),
+        json!({}),
+        Providers::new(Arc::new(c)).unwrap(),
+        false,
+    )
+    .unwrap();
+    s2.vad.active = true;
+    s2.vad.voiced = 500;
+    s2.vad.pcm = vec![1000; 24000];
+    s2.candidate = "Season four is rolling out in cours.".into();
+    s2.assess(false);
+    let msg2 = timeout(Duration::from_secs(3), s2.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        msg2,
+        Input::NativeVerdict { ref verdict, .. } if verdict == "backchannel"
+    ));
+    assert_eq!(llm_hits.load(Ordering::Relaxed), 1);
+
+    assert!(PERSONA.contains("NEVER claim you can't integrate"));
+    assert!(TOOL_INTENT.contains("Would you like me to look into that?"));
+    server.abort();
+}
