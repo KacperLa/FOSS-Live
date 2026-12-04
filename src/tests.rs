@@ -2723,7 +2723,8 @@ async fn native_interruption_check_prefers_stt_and_falls_back_to_llm() {
     ));
     assert_eq!(llm_hits.load(Ordering::Relaxed), 1);
 
-    assert!(PERSONA.contains("NEVER claim you can't integrate"));
+    assert!(PERSONA.contains("Do not reject a request"));
+    assert!(TOOL_INTENT.contains("Self-contained handoffs"));
     assert!(TOOL_INTENT.contains("Would you like me to look into that?"));
     server.abort();
 }
