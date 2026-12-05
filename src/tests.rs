@@ -2728,3 +2728,52 @@ async fn native_interruption_check_prefers_stt_and_falls_back_to_llm() {
     assert!(TOOL_INTENT.contains("Would you like me to look into that?"));
     server.abort();
 }
+
+#[tokio::test]
+async fn leaked_tool_call_text_is_stripped_and_suppressed_on_non_tool_turns() {
+    assert_eq!(
+        clean("<|tool_call|>call:delegate_to_agent{task:<|\"|>check weather<|\"|>}"),
+        ""
+    );
+    assert_eq!(
+        clean("< toolcall>call:delegatetoagent{task:< \" >check the current weather< \" >}"),
+        ""
+    );
+    assert_eq!(
+        clean("On it! \n\ndelegate_to_agent(task=\"check the weather\")"),
+        "On it!"
+    );
+
+    let mut s = session();
+    result_task(&mut s);
+    let id = s.start_text_stream(Purpose::Ack("task".into()));
+    let leak = "<|tool_call|>call:delegate_to_agent{task:<|\"|>check weather<|\"|>}";
+    s.handle_input(Input::TextDelta {
+        id: id.clone(),
+        text: leak.into(),
+    });
+    s.handle_input(Input::StreamEnd {
+        id,
+        reply: Ok(reply(leak, None)),
+    });
+    assert!(s.queue.is_empty());
+    assert!(s.history.is_empty());
+}
+
+#[tokio::test]
+async fn unconfigured_decision_fast_paths_finished_and_passive_backchannels() {
+    let mut c = config();
+    c.decision_url.clear();
+    let p = Providers::new(Arc::new(c)).unwrap();
+    assert!(p.finished("What is the weather today?").await);
+    assert_eq!(
+        p.interruption("Mm-hmm.", "Season four is rolling out in cours.", &[])
+            .await,
+        "backchannel"
+    );
+    assert_eq!(
+        p.interruption("Mm-hmm.", "Did you want me to check tomorrow?", &[])
+            .await,
+        "interrupt"
+    );
+}
