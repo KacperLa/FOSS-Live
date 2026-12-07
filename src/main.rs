@@ -893,16 +893,22 @@ impl Providers {
             json!({"interrupt":"User takes the floor, corrects, asks or answers a question, or intent is ambiguous.","backchannel":"Clearly passive encouragement, e.g. mhm or keep going during an explanation."}),650).await.unwrap_or_else(|_|"interrupt".into())
     }
     async fn complete(&self, messages: Vec<Value>, tools: bool, force: bool) -> Result<Reply> {
-        self.complete_stream(messages, tools, force, None).await
+        self.complete_stream(messages, tools, force, !tools, None)
+            .await
     }
     async fn complete_stream(
         &self,
         messages: Vec<Value>,
         tools: bool,
         force: bool,
+        disable_thinking: bool,
         sink: Option<(mpsc::Sender<Input>, String)>,
     ) -> Result<Reply> {
         let mut body = json!({"model":self.c.llm_model,"messages":messages,"stream":true,"reasoning_effort":self.c.reasoning,"max_tokens":384});
+        if disable_thinking && self.c.reasoning == "none" {
+            // Local servers (e.g. Gemma 4) ignore reasoning_effort; disable thinking on non-tool turns via chat_template_kwargs.
+            body["chat_template_kwargs"] = json!({"enable_thinking": false});
+        }
         if sink.is_some() {
             if let Some(temp) = self.c.llm_temperature {
                 // Keep conversational turns expressive while nudging tool-capable turns slightly steadier.
@@ -1211,6 +1217,7 @@ fn strip_leaked_tool_calls(s: &str) -> &str {
         "call:delegate_to_agent",
         "call:delegatetoagent",
         "delegate_to_agent(",
+        "delegate_to_agent{",
     ]
     .into_iter()
     .filter_map(|m| lower.find(m))
@@ -1518,6 +1525,9 @@ impl Purpose {
     }
     fn is_commentary(&self) -> bool {
         matches!(self, Self::Commentary(_) | Self::ProgressCommentary(_))
+    }
+    fn disable_thinking(&self) -> bool {
+        matches!(self, Self::Greeting | Self::Ack(_) | Self::Commentary(_))
     }
 }
 struct ResultBuffer {
@@ -2136,6 +2146,7 @@ impl Session {
                     messages,
                     purpose.tools(),
                     false,
+                    purpose.disable_thinking(),
                     Some((tx.clone(), stream_id.clone())),
                 )
                 .await;
@@ -2277,7 +2288,13 @@ impl Session {
                 return;
             }
             let reply = p
-                .complete_stream(messages, true, false, Some((tx.clone(), stream_id.clone())))
+                .complete_stream(
+                    messages,
+                    true,
+                    false,
+                    false,
+                    Some((tx.clone(), stream_id.clone())),
+                )
                 .await;
             if reply.is_ok() {
                 // Flush the final spoken sentence to TTS immediately without waiting for STT.
@@ -2307,8 +2324,13 @@ impl Session {
         let stream_id = self.start_text_stream(Purpose::User);
         let silence_left = self.p.c.silence_ms.saturating_sub(self.vad.quiet);
         self.assessment = Some(self.jobs.spawn(async move {
-            let generation =
-                p.complete_stream(messages, true, false, Some((tx.clone(), stream_id.clone())));
+            let generation = p.complete_stream(
+                messages,
+                true,
+                false,
+                false,
+                Some((tx.clone(), stream_id.clone())),
+            );
             let commitment = async {
                 if !forced {
                     tokio::time::sleep(Duration::from_millis(silence_left)).await;

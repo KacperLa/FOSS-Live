@@ -2201,9 +2201,14 @@ async fn messages_keep_static_prefix_for_kv_cache_across_tasks_and_events() {
     assert_eq!(reqs[0]["temperature"], json!(0.75));
     assert_eq!(reqs[0]["top_p"], json!(0.92));
     assert_eq!(reqs[0]["presence_penalty"], json!(0.4));
+    assert_eq!(
+        reqs[0]["chat_template_kwargs"],
+        json!({"enable_thinking": false})
+    );
     drop(reqs);
 
-    // Tool-capable user turns stay conversational (capped at 0.65) with moderate presence penalty.
+    // Tool-capable user turns stay conversational (capped at 0.65) with moderate presence penalty,
+    // and keep thinking enabled so local tool-call parsers stay reliable.
     s2.generate(Purpose::User);
     loop {
         let i = timeout(Duration::from_secs(3), s2.rx.recv())
@@ -2219,6 +2224,7 @@ async fn messages_keep_static_prefix_for_kv_cache_across_tasks_and_events() {
     let reqs = mock.requests.lock().await;
     assert_eq!(reqs[1]["temperature"], json!(0.65));
     assert_eq!(reqs[1]["presence_penalty"], json!(0.25));
+    assert!(reqs[1].get("chat_template_kwargs").is_none());
     server.abort();
 }
 
@@ -2742,6 +2748,10 @@ async fn leaked_tool_call_text_is_stripped_and_suppressed_on_non_tool_turns() {
     assert_eq!(
         clean("On it! \n\ndelegate_to_agent(task=\"check the weather\")"),
         "On it!"
+    );
+    assert_eq!(
+        clean("delegate_to_agent{task:<|\"|>What is the upcoming season?<|\"|>}"),
+        ""
     );
 
     let mut s = session();
