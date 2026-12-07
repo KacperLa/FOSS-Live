@@ -2238,6 +2238,24 @@ async fn sentences_preserve_ellipses_and_numbered_items_and_emit_completed_tail(
         sentences("1. First item. 2. Second item."),
         vec!["1. First item.", "2. Second item."]
     );
+    assert_eq!(
+        sentences("It doesn't send a \"Hermes prompt.\" Instead, it embeds them."),
+        vec![
+            "It doesn't send a \"Hermes prompt.\"",
+            "Instead, it embeds them."
+        ]
+    );
+    assert_eq!(
+        sentences("He said \"Dr.\" today. (That works!) Next sentence."),
+        vec!["He said \"Dr.\" today.", "(That works!)", "Next sentence."]
+    );
+    assert_eq!(
+        sentences("She said \"Wait...\" and smiled."),
+        vec!["She said \"Wait...\" and smiled."]
+    );
+    assert!(ends_sentence("It doesn't send a \"Hermes prompt.\""));
+    assert!(ends_sentence("Sounds good (really!)."));
+    assert!(!ends_sentence("He said \"Dr.\""));
 
     let mut s = session();
     s.committed = Some((0, 0));
@@ -2731,6 +2749,7 @@ async fn native_interruption_check_prefers_stt_and_falls_back_to_llm() {
 
     assert!(PERSONA.contains("Do not reject a request"));
     assert!(TOOL_INTENT.contains("Self-contained handoffs"));
+    assert!(TOOL_INTENT.contains("empty text"));
     assert!(TOOL_INTENT.contains("Would you like me to look into that?"));
     server.abort();
 }
