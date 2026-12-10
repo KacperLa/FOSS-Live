@@ -2748,7 +2748,7 @@ async fn native_interruption_check_prefers_stt_and_falls_back_to_llm() {
     assert_eq!(llm_hits.load(Ordering::Relaxed), 1);
 
     assert!(PERSONA.contains("Do not reject a request"));
-    assert!(TOOL_INTENT.contains("Self-contained handoffs"));
+    assert!(TOOL_INTENT.contains("Keep tool arguments ultra-brief"));
     assert!(TOOL_INTENT.contains("empty text"));
     assert!(TOOL_INTENT.contains("Would you like me to look into that?"));
     server.abort();
@@ -2805,4 +2805,148 @@ async fn unconfigured_decision_fast_paths_finished_and_passive_backchannels() {
             .await,
         "interrupt"
     );
+}
+
+#[tokio::test]
+async fn rich_progress_trail_accumulates_and_preserves_ack() {
+    let mut s = session();
+    s.started = true;
+    s.tasks.insert(
+        "del_1".into(),
+        Task {
+            id: "del_1".into(),
+            task: "Check calendar".into(),
+            state: "pending".into(),
+            update: String::new(),
+            result: String::new(),
+            updates: 0,
+        },
+    );
+    s.command(
+        json!({"type":"session.thinking.append","delegation_id":"del_1","content":"Running web_search: GPU prices"}),
+        false,
+    )
+    .unwrap();
+    s.command(
+        json!({"type":"session.thinking.append","delegation_id":"del_1","content":"Running web_search: GPU prices"}),
+        false,
+    )
+    .unwrap();
+    s.command(
+        json!({"type":"session.thinking.append","delegation_id":"del_1","content":"[main] Comparing 3 listings"}),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        s.tasks["del_1"].update,
+        "Running web_search: GPU prices\n[main] Comparing 3 listings"
+    );
+    // Progress trace must NOT suppress an Ack stream.
+    let sid = s.start_text_stream(Purpose::Ack("del_1".into()));
+    s.handle_input(Input::TextDelta {
+        id: sid.clone(),
+        text: "On it. ".into(),
+    });
+    s.handle_input(Input::StreamEnd {
+        id: sid,
+        reply: Ok(reply("On it.", None)),
+    });
+    assert!(!s.queue.is_empty());
+}
+
+#[tokio::test]
+async fn steer_and_cancel_delegation_tools_emit_events() {
+    let steer_call = json!({
+        "id": "call_steer",
+        "type": "function",
+        "function": {
+            "name": "steer_delegation",
+            "arguments": "{\"delegation_id\":\"del_1\",\"instruction\":\"Check next week instead\"}"
+        }
+    });
+    let cancel_call = json!({
+        "id": "call_cancel",
+        "type": "function",
+        "function": {
+            "name": "cancel_delegation",
+            "arguments": "{\"delegation_id\":\"del_1\",\"reason\":\"user changed mind\"}"
+        }
+    });
+    assert!(
+        validate_reply_with_controls(
+            reply("", None),
+            BTreeMap::from([(0, steer_call.clone())]),
+            true,
+            false,
+            false,
+        )
+        .is_err()
+    );
+    assert!(
+        validate_reply_with_controls(
+            reply("", None),
+            BTreeMap::from([(0, steer_call.clone())]),
+            true,
+            true,
+            false,
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_reply_with_controls(
+            reply("", None),
+            BTreeMap::from([(0, cancel_call.clone())]),
+            true,
+            true,
+            false,
+        )
+        .is_ok()
+    );
+
+    let mut s = session();
+    let mut events = s.h.events.subscribe();
+    s.started = true;
+    s.tasks.insert(
+        "del_1".into(),
+        Task {
+            id: "del_1".into(),
+            task: "Long research".into(),
+            state: "pending".into(),
+            update: String::new(),
+            result: String::new(),
+            updates: 0,
+        },
+    );
+    assert!(s.has_pending_tasks());
+
+    s.committed = Some((s.epoch, s.revision));
+    let sid = s.start_text_stream(Purpose::User);
+    s.handle_input(Input::StreamEnd {
+        id: sid,
+        reply: Ok(reply("Sure, focusing on next week.", Some(steer_call))),
+    });
+    assert!(s.tasks["del_1"].update.contains("Steering: Check next week instead"));
+    let ev = events.try_recv().unwrap();
+    assert_eq!(ev["type"], "session.delegation.steer");
+    assert_eq!(ev["delegation_id"], "del_1");
+    assert_eq!(ev["instruction"], "Check next week instead");
+
+    let sid2 = s.start_text_stream(Purpose::User);
+    s.handle_input(Input::StreamEnd {
+        id: sid2,
+        reply: Ok(reply("Stopping that now.", Some(cancel_call))),
+    });
+    assert_eq!(s.tasks["del_1"].state, "cancelling");
+    assert!(!s.has_pending_tasks());
+    let ev2 = events.try_recv().unwrap();
+    assert_eq!(ev2["type"], "session.delegation.cancel");
+    assert_eq!(ev2["delegation_id"], "del_1");
+    assert_eq!(ev2["reason"], "user changed mind");
+
+    s.command(
+        json!({"type":"session.commentary.append","delegation_id":"del_1","content":"Cancelled that task."}),
+        false,
+    )
+    .unwrap();
+    assert_eq!(s.tasks["del_1"].state, "cancelled");
 }
